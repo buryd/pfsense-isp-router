@@ -4,6 +4,8 @@ Adds a **LAN44** network to the working home router described in `pfSense-Home-R
 
 The home LAN (`192.168.10.0/24`) keeps using the Cox connection for normal internet. This procedure has not been applied to a router.
 
+Section 11 lists every interface, gateway, route, and firewall rule this setup needs. The worked example for subnet `44.27.10.192/28` is in `LAN44-traffic-flow.md`.
+
 ## 1. What this adds
 
 | Item | Value |
@@ -364,10 +366,112 @@ Add these under **Firewall > Rules > Floating**:
 
 The second rule does not block the tunnel itself. WireGuard packets are addressed to the Connect endpoint. If that endpoint address is inside 44Net, add a pass rule **above** the second block rule: WAN, out, destination = the endpoint `/32`, protocol UDP, destination port = the Connect port.
 
-## 11. Turn it on and test
+## 11. Required interfaces, gateways, routes, and rules
+
+Use this list after sections 6 through 10. Replace `44.x.y.0/zz` and the LAN44 address with the subnet Connect assigned. The tunnel `/32` and the Connect endpoint address come from the tunnel configuration. The WAN address and WAN gateway come from Cox.
+
+### 11.1 Interfaces
+
+| Interface | Address | Upstream gateway on the interface | Role |
+|---|---|---|---|
+| WAN | Public IPv4 from Cox, by DHCP | The gateway Cox supplies | Internet, and the outer WireGuard packets |
+| LAN | `192.168.10.1/24` | None | Home network |
+| LAN44 | First usable address of `44.x.y.0/zz` | None | 44Net devices |
+| NET44 | Tunnel address `/32` | `NET44_GW` | Inner 44Net traffic |
+
+LAN44 may be a spare Ethernet port, a supported USB adapter, or VLAN 44 on the LAN port. Do not set an upstream gateway on LAN or LAN44.
+
+### 11.2 Gateways
+
+| Gateway | Address | Used by |
+|---|---|---|
+| WAN gateway | The gateway Cox gives the WAN interface | Default route, and the endpoint `/32` route when that route is required |
+| `NET44_GW` | Tunnel IPv4 address, without `/32` | Static routes for `44.0.0.0/9` and `44.128.0.0/10`, and the LAN44 policy route |
+| LAN44 gateway | First usable address of `44.x.y.0/zz` | Default gateway and DNS server for every LAN44 device |
+| Home gateway | `192.168.10.1` | Default gateway and DNS server for home devices |
+
+Set **Default Gateway IPv4** to the WAN gateway. Disable gateway monitoring on `NET44_GW`.
+
+### 11.3 Routes on pfSense
+
+Connected routes appear when the interfaces are addressed. Add the static routes yourself.
+
+| Destination | Next hop | Kind |
+|---|---|---|
+| `0.0.0.0/0` | WAN gateway | Default route |
+| WAN subnet | WAN, connected | Reach the Cox gateway |
+| `192.168.10.0/24` | LAN, connected | Reach home devices |
+| `44.x.y.0/zz` | LAN44, connected | Reach LAN44 devices |
+| Tunnel address `/32` | NET44, connected | The WireGuard interface |
+| `44.0.0.0/9` | `NET44_GW` | Static route into the tunnel |
+| `44.128.0.0/10` | `NET44_GW` | Static route into the tunnel |
+| Connect endpoint `/32` | WAN gateway | Static route, only if the endpoint address is inside `44.0.0.0/9` or `44.128.0.0/10` |
+
+44Net Connect must also route `44.x.y.0/zz` to this tunnel. That route is created in the Connect dashboard when the subnet is attached to the tunnel. It is not a route typed into pfSense.
+
+### 11.4 Routes on a LAN44 device
+
+| Destination | Next hop |
+|---|---|
+| Its own subnet `44.x.y.0/zz` | Directly on LAN44 |
+| Every other address | LAN44 gateway |
+
+The device does not need a route to the tunnel. pfSense sends permitted 44Net traffic into the tunnel.
+
+### 11.5 Firewall and NAT rules
+
+Aliases:
+
+| Alias | Contents |
+|---|---|
+| `NET44_NETS` | `44.0.0.0/9`, `44.128.0.0/10` |
+| `LAN44_NET` | `44.x.y.0/zz` |
+
+LAN44, from the top:
+
+| Order | Action | Protocol | Source | Destination | Gateway |
+|---|---|---|---|---|---|
+| 1 | Pass | UDP | `LAN44_NET` | LAN44 address, port 67 | Default |
+| 2 | Pass | TCP/UDP | `LAN44_NET` | LAN44 address, port 53 | Default |
+| 3 | Pass | ICMP | `LAN44_NET` | LAN44 address | Default |
+| 4 | Block | Any | `LAN44_NET` | LAN44 address | Default |
+| 5 | Block | Any | `LAN44_NET` | `192.168.10.0/24` | Default |
+| 6 | Pass | Any | `LAN44_NET` | `NET44_NETS` | `NET44_GW` |
+| 7 | Block | Any | `LAN44_NET` | Any | Default |
+
+NET44, from the top, on the NET44 tab only:
+
+| Order | Action | Protocol | Source | Destination |
+|---|---|---|---|---|
+| 1 | Block | Any | Any | `192.168.10.0/24` |
+| 2 | Block | Any | Any | This Firewall |
+| 3 | Pass | Any | `NET44_NETS` | `LAN44_NET` |
+| 4 | Block | Any | Any | Any |
+
+WAN and floating:
+
+| Where | Action | Direction | Source | Destination | Notes |
+|---|---|---|---|---|---|
+| WAN | No pass rule to LAN44 | In | Any | `LAN44_NET` | Internet clients must not reach LAN44 through the Cox address |
+| WAN | No WireGuard pass rule | In | Any | WAN address | The tunnel starts from inside |
+| Floating | Block | Out on WAN | `LAN44_NET` | Any | LAN44 packets must not leave through Cox |
+| Floating | Block | Out on WAN | Any | `NET44_NETS` | 44Net destinations must not leave through Cox |
+| Floating, only if the endpoint is inside 44Net | Pass | Out on WAN | Any | Endpoint `/32`, UDP, Connect port | Place this above the 44Net block |
+
+Home LAN keeps its existing rule that allows the home subnet to reach the internet. Do not add a home-LAN rule that passes traffic to LAN44. Do not add an allow-all rule on the WireGuard group tab.
+
+Outbound NAT, Hybrid mode:
+
+| Interface | Source | Action |
+|---|---|---|
+| WAN | `192.168.10.0/24` | Translate to the WAN address. This is the automatic rule. |
+| NET44 | `LAN44_NET` | Do not NAT |
+| WAN | `LAN44_NET` | Do not NAT |
+
+## 12. Turn it on and test
 
 1. Back up the configuration first. See the main guide.
-2. Confirm the rules in section 10 are saved and applied, and that DHCP on LAN44 is still off.
+2. Confirm the rules in section 10 are saved and applied, the list in section 11 matches the router, and DHCP on LAN44 is still off.
 3. Enable DHCP on LAN44.
 4. Connect **one** test device to LAN44, by cable or by the LAN44 Wi-Fi network. Do not connect it to the home LAN.
 5. On that device, check the address it received.
@@ -401,7 +505,7 @@ ping 192.168.10.1             # Should fail
 11. Reboot pfSense and repeat steps 5 to 8.
 12. When one device works, connect the rest. **Status > DHCP Leases** should show only LAN44-pool addresses for devices on that network.
 
-## 12. What LAN44 devices can and cannot do
+## 13. What LAN44 devices can and cannot do
 
 | From a LAN44 device | Result |
 |---|---|
@@ -415,7 +519,7 @@ ping 192.168.10.1             # Should fail
 
 Software updates on LAN44 devices will fail while this policy is in place, because update servers are usually not on 44Net. Update a device from the home LAN, or add a temporary, narrow firewall rule, and remove that rule afterward.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Check |
 |---|---|
@@ -430,7 +534,7 @@ Software updates on LAN44 devices will fail while this policy is in place, becau
 | Device can reach `1.1.1.1` | Rule 7 on LAN44 is missing, or it is above the pass rule. Check **Diagnostics > States**. |
 | 44Net traffic still works when the tunnel is down | A LAN44 packet is leaving through WAN. Recheck the floating rules and the gateway on the LAN44 pass rule. |
 
-## 14. Undo
+## 15. Undo
 
 1. Disable DHCP on LAN44.
 2. Disable the LAN44 and NET44 interfaces, or remove those assignments.
@@ -441,7 +545,7 @@ Software updates on LAN44 devices will fail while this policy is in place, becau
 
 The home LAN is unaffected if those steps are done in this order and the WAN default route is left in place.
 
-## 15. Sources
+## 16. Sources
 
 - [44Net Connect on pfSense](https://wiki.ampr.org/wiki/44Net_Connect/pfSense)
 - [44Net Connect pfSense quick start](https://wiki.ampr.org/wiki/44Net_Connect/Quick_Start/PFsense)
